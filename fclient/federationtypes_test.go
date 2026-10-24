@@ -268,3 +268,43 @@ func TestRespPeekUnmarshalJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestRoomHierarchyRoomSummaryFields(t *testing.T) {
+	input := `{"room_id":"!a:example.org","num_joined_members":1,"world_readable":false,"guest_can_join":false,` +
+		`"children_state":[],"encryption":"m.megolm.v1.aes-sha2","room_version":"12"}`
+	var room RoomHierarchyRoom
+	if err := json.Unmarshal([]byte(input), &room); err != nil {
+		t.Fatal(err)
+	}
+	if room.Encryption != "m.megolm.v1.aes-sha2" || room.RoomVersion != "12" {
+		t.Fatalf("got encryption %q, room_version %q", room.Encryption, room.RoomVersion)
+	}
+
+	// Both fields are optional, so an unencrypted room without a known
+	// version leaves them out.
+	out, err := json.Marshal(RoomHierarchyRoom{PublicRoom: PublicRoom{RoomID: "!b:example.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "encryption") || strings.Contains(string(out), "room_version") {
+		t.Fatalf("unexpected optional fields in %s", out)
+	}
+
+	// MSC3266 is merged, so the unstable im.nheko.summary keys are neither
+	// read nor written.
+	var unstable RoomHierarchyRoom
+	if err := json.Unmarshal([]byte(`{"room_id":"!c:example.org","im.nheko.summary.encryption":"x","im.nheko.summary.room_version":"1"}`), &unstable); err != nil {
+		t.Fatal(err)
+	}
+	if unstable.Encryption != "" || unstable.RoomVersion != "" {
+		t.Fatalf("unstable keys were decoded: %+v", unstable)
+	}
+	out, err = json.Marshal(room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "im.nheko") || !strings.Contains(string(out), `"encryption":"m.megolm.v1.aes-sha2"`) ||
+		!strings.Contains(string(out), `"room_version":"12"`) {
+		t.Fatalf("unexpected encoding %s", out)
+	}
+}
