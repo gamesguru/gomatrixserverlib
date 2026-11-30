@@ -132,6 +132,22 @@ type KeyDatabase interface {
 	StoreKeys(ctx context.Context, results map[PublicKeyLookupRequest]PublicKeyLookupResult) error
 }
 
+// KeyCandidateFetcher is implemented by a KeyDatabase that retains more than
+// one body for a key ID. FetchKeyCandidates returns every body eligible to
+// verify a message at the requested timestamp, including the current body.
+// Returning duplicates is allowed; the verifier de-duplicates by trial.
+type KeyCandidateFetcher interface {
+	FetchKeyCandidates(ctx context.Context, requests map[PublicKeyLookupRequest]spec.Timestamp) (map[PublicKeyLookupRequest][]PublicKeyLookupResult, error)
+}
+
+// KeyBodyUsageRecorder is implemented by a KeyDatabase that wants to know
+// which key body verified an event, so it can pin that body against storage
+// eviction. It is only called for event verification requests, never for
+// X-Matrix request authentication.
+type KeyBodyUsageRecorder interface {
+	RecordKeyBodyUsage(ctx context.Context, request PublicKeyLookupRequest, result PublicKeyLookupResult) error
+}
+
 // A KeyRing stores keys for matrix servers and provides methods for verifying JSON messages.
 type KeyRing struct {
 	KeyFetchers []KeyFetcher
@@ -151,6 +167,11 @@ type VerifyJSONRequest struct {
 	// ValidityCheckingFunc is used to validate signatures. This can be used
 	// to enforce strict validation of signatures.
 	ValidityCheckingFunc SignatureValidityCheckFunc
+	// TryRetainedBodies asks the verifier to try every retained body for the
+	// key ID when the current body does not verify the signature. Event
+	// verification sets this; X-Matrix request authentication must leave it
+	// false, because requests are checked only against the live keyset.
+	TryRetainedBodies bool
 }
 
 // A VerifyJSONResult is the result of checking the signature of a JSON message.
@@ -176,11 +197,6 @@ func (k KeyRing) VerifyJSONs(ctx context.Context, requests []VerifyJSONRequest) 
 	logger := internal.GetLogger(ctx)
 	results := make([]VerifyJSONResult, len(requests))
 	keyIDs := make([][]KeyID, len(requests))
-
-	// Store the initial number of requests that were made. We'll remove
-	// things from the requests array that we no longer need, but we later
-	// need to check that we satisfied the full number of requests.
-	numRequests := len(requests)
 
 	for i := range requests {
 		ids, err := ListKeyIDs(string(requests[i].ServerName), requests[i].Message)
@@ -237,23 +253,19 @@ func (k KeyRing) VerifyJSONs(ctx context.Context, requests []VerifyJSONRequest) 
 		}
 	}
 
-	if len(keysFetched) == numRequests {
-		// If our key requests are all satisfied then we can try performing
-		// a verification using our keys.
-		k.checkUsingKeys(requests, results, keyIDs, keysFetched)
-
-		// If we run into any errors when verifying using the keys that we
-		// have then we can hit federation and check for updated keys.
-		errored := false
-		for _, r := range results {
-			if r.Error != nil {
-				errored = true
-				break
-			}
-		}
-		if !errored {
-			return results, nil
-		}
+	if len(keysFetched) > 0 {
+		k.checkUsingKeys(ctx, requests, results, keyIDs, keysFetched)
+	}
+	// A signature may have been made with a retained body that is no longer
+	// current. Only event verification opts into this; request authentication
+	// stays on the live keyset.
+	k.checkUsingCandidates(ctx, requests, results, keyIDs)
+	// A failed signature is evidence that a cached body may be superseded.
+	// Re-request those keys so the fetchers run even when the database
+	// considered the cached key valid.
+	requeueFailedKeys(requests, results, keyIDs, keyRequests)
+	if len(keyRequests) == 0 {
+		return results, nil
 	}
 
 	var fetchErrors []string
@@ -318,7 +330,8 @@ func (k KeyRing) VerifyJSONs(ctx context.Context, requests []VerifyJSONRequest) 
 
 	// Now that we've fetched all of the keys we need, try to check
 	// if the requests are valid.
-	k.checkUsingKeys(requests, results, keyIDs, keysFetched)
+	k.checkUsingKeys(ctx, requests, results, keyIDs, keysFetched)
+	k.checkUsingCandidates(ctx, requests, results, keyIDs)
 
 	// Add the keys to the database so that we won't need to fetch them again.
 	if err := k.KeyDatabase.StoreKeys(ctx, keysFetched); err != nil {
@@ -464,8 +477,90 @@ func (k *KeyRing) publicKeyRequests(
 	return keyRequests
 }
 
-func (k *KeyRing) checkUsingKeys(
+// requeueFailedKeys puts the key IDs for failed requests back into the fetch
+// set. Without this, a live cached body that does not verify the signature
+// would stop the fetchers from ever asking for a newer body.
+func requeueFailedKeys(
 	requests []VerifyJSONRequest, results []VerifyJSONResult, keyIDs [][]KeyID,
+	keyRequests map[PublicKeyLookupRequest]spec.Timestamp,
+) {
+	for i := range requests {
+		if results[i].Error == nil {
+			continue
+		}
+		for _, keyID := range keyIDs[i] {
+			keyRequests[PublicKeyLookupRequest{requests[i].ServerName, keyID}] = requests[i].AtTS
+		}
+	}
+}
+
+// recordKeyUsage pins the body that verified an event. Request
+// authentication never sets TryRetainedBodies, so retired bodies used to
+// authenticate requests are not pinned by this callback.
+func (k KeyRing) recordKeyUsage(
+	ctx context.Context, request VerifyJSONRequest, keyID KeyID, result PublicKeyLookupResult,
+) {
+	if !request.TryRetainedBodies {
+		return
+	}
+	recorder, ok := k.KeyDatabase.(KeyBodyUsageRecorder)
+	if !ok {
+		return
+	}
+	_ = recorder.RecordKeyBodyUsage(ctx, PublicKeyLookupRequest{request.ServerName, keyID}, result)
+}
+
+// checkUsingCandidates tries every retained body for requests that opted into
+// trial verification and still have no valid signature.
+func (k KeyRing) checkUsingCandidates(
+	ctx context.Context, requests []VerifyJSONRequest, results []VerifyJSONResult, keyIDs [][]KeyID,
+) {
+	fetcher, ok := k.KeyDatabase.(KeyCandidateFetcher)
+	if !ok {
+		return
+	}
+	lookup := map[PublicKeyLookupRequest]spec.Timestamp{}
+	for i := range requests {
+		if results[i].Error == nil || !requests[i].TryRetainedBodies {
+			continue
+		}
+		for _, keyID := range keyIDs[i] {
+			lookup[PublicKeyLookupRequest{requests[i].ServerName, keyID}] = requests[i].AtTS
+		}
+	}
+	if len(lookup) == 0 {
+		return
+	}
+	candidates, err := fetcher.FetchKeyCandidates(ctx, lookup)
+	if err != nil {
+		return
+	}
+	for i := range requests {
+		if results[i].Error == nil || !requests[i].TryRetainedBodies {
+			continue
+		}
+		for _, keyID := range keyIDs[i] {
+			for _, candidate := range candidates[PublicKeyLookupRequest{requests[i].ServerName, keyID}] {
+				if !candidate.WasValidAt(requests[i].AtTS, requests[i].ValidityCheckingFunc) {
+					continue
+				}
+				if err := VerifyJSON(
+					string(requests[i].ServerName), keyID, ed25519.PublicKey(candidate.Key), requests[i].Message,
+				); err == nil {
+					results[i].Error = nil
+					k.recordKeyUsage(ctx, requests[i], keyID, candidate)
+					break
+				}
+			}
+			if results[i].Error == nil {
+				break
+			}
+		}
+	}
+}
+
+func (k *KeyRing) checkUsingKeys(
+	ctx context.Context, requests []VerifyJSONRequest, results []VerifyJSONResult, keyIDs [][]KeyID,
 	keys map[PublicKeyLookupRequest]PublicKeyLookupResult,
 ) {
 	for i := range requests {
@@ -498,6 +593,7 @@ func (k *KeyRing) checkUsingKeys(
 			}
 			// The signature is valid, set the result to nil.
 			results[i].Error = nil
+			k.recordKeyUsage(ctx, requests[i], keyID, serverKey)
 			break
 		}
 	}

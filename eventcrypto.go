@@ -90,6 +90,7 @@ func prefetchRequests(events []PDU, userIDForSender spec.UserIDForSender) []Veri
 				AtTS:                 e.OriginServerTS(),
 				ServerName:           server,
 				ValidityCheckingFunc: verImpl.SignatureValidityCheck,
+				TryRetainedBodies:    true,
 			})
 		}
 	}
@@ -192,6 +193,7 @@ func VerifyEventSignatures(ctx context.Context, e PDU, verifier JSONVerifier, us
 			AtTS:                 e.OriginServerTS(),
 			ServerName:           serverName,
 			ValidityCheckingFunc: verImpl.SignatureValidityCheck,
+			TryRetainedBodies:    true,
 		}
 		toVerify = append(toVerify, v)
 	}
@@ -245,6 +247,7 @@ func validateMXIDMappingSignatures(ctx context.Context, e PDU, mapping MXIDMappi
 			AtTS:                 e.OriginServerTS(),
 			ServerName:           s,
 			ValidityCheckingFunc: verImpl.SignatureValidityCheck,
+			TryRetainedBodies:    true,
 		}
 		toVerify = append(toVerify, v)
 	}

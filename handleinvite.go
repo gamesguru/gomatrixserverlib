@@ -94,6 +94,7 @@ func HandleInvite(ctx context.Context, input HandleInviteInput) (PDU, error) {
 		Message:              redacted,
 		AtTS:                 input.InviteEvent.OriginServerTS(),
 		ValidityCheckingFunc: StrictValiditySignatureCheck,
+		TryRetainedBodies:    true,
 	}}
 	verifyResults, err := input.Verifier.VerifyJSONs(ctx, verifyRequests)
 	if err != nil {
