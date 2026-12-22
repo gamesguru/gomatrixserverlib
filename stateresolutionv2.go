@@ -296,6 +296,11 @@ func ResolveStateConflictsV2New(
 	allConflictedNew = append(allConflictedNew, conflicted...)
 	allConflictedNew = append(allConflictedNew, authDifferenceNew...)
 
+	// Auth chains have to be followed through the whole full conflicted set:
+	// an event which is only in the auth difference may be the sole link
+	// between a control event and an older event which it supersedes.
+	fullConflictedMap := eventMapFromEvents(allConflictedNew)
+
 	// The full power set function returns the event and all of its auth
 	// events that also happen to appear in the conflicted set. This will
 	// effectively allow us to pull in all related events for any control
@@ -308,7 +313,7 @@ func ResolveStateConflictsV2New(
 			if _, ok := visited[authEventID]; ok {
 				continue
 			}
-			if event, ok := r.conflictedEventMap[authEventID]; ok {
+			if event, ok := fullConflictedMap[authEventID]; ok {
 				events = append(events, fullControlSet(event)...)
 			}
 			visited[authEventID] = struct{}{}
